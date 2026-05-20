@@ -1,7 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ratelimit
-PKG_RELEASE:=1
+PKG_VERSION:=2025.06.15~125fff7f
+PKG_RELEASE:=1fw1
 
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=Thibaut VARÈNE <hacks@slashdirt.org>

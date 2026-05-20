@@ -54,10 +54,11 @@ function qdisc_del_leaf(iface, id) {
 	cmd(`tc class del dev ${iface} parent 1:1 classid 1:${id}`, true);
 }
 
-function qdisc_add(iface) {
+function qdisc_add(iface, rate) {
+	rate ??= "1000mbit";
 	return cmd(`tc qdisc add dev ${iface} root handle 1: htb default 2`) &&
-	       cmd(`tc class add dev ${iface} parent 1: classid 1:1 htb rate 1000mbit burst 6k`) &&
-	       qdisc_add_leaf(iface, 2, "ceil 1000mbit");
+	       cmd(`tc class add dev ${iface} parent 1: classid 1:1 htb rate ${rate} burst 6k`) &&
+	       qdisc_add_leaf(iface, 2, `ceil ${rate}`);
 }
 
 function qdisc_del(iface) {
@@ -130,15 +131,16 @@ function linux_client_set(device, client) {
 
 let ops = {
 	device: {
-		add: function(name) {
+		add: function(device) {
+			let name = device.name;
 			let ifbdev = ifb_dev(name);
 
 			qdisc_del(name);
 			ifb_del(name, ifbdev);
 
-			let ret = qdisc_add(name) &&
+			let ret = qdisc_add(name, device.data?.rate_egress) &&
 				  ifb_add(name, ifbdev) &&
-				  qdisc_add(ifbdev);
+				  qdisc_add(ifbdev, device.data?.rate_ingress);
 
 			if (!ret) {
 				ERR(`failed to setup device ${name}`);
@@ -170,14 +172,15 @@ function get_device(devices, name) {
 	if (device)
 		return device;
 
-	if (!ops.device.add(name))
-		return null;
-
 	device = {
 		name: name,
+		data: {},
 		clients: {},
 		client_order: [],
 	};
+
+	if (!ops.device.add(device))
+		return null;
 
 	devices[name] = device;
 
@@ -246,7 +249,7 @@ function set_client(device, client, data) {
 
 	if (update && !ops.client.set(device, client)) {
 		// try to reset the device - work around ifup/down while ratelimit is running
-		if (ops.device.add(device.name) && ops.client.set(device, client))
+		if (ops.device.add(device) && ops.client.set(device, client))
 			return true;
 		del_client(device, client.address);
 		return false;
@@ -262,10 +265,38 @@ function set_client(device, client, data) {
 	return true;
 }
 
+function set_device(device, data) {
+	let update = false;
+
+	for (let key in data) {
+		if (device.data[key] != data[key])
+			update = true;
+
+		device.data[key] = data[key];
+	}
+
+	if (update && !ops.device.add(device)) {
+		del_device(device.name);
+		return false;
+	}
+
+	for (let address, client in device.clients)
+		ops.client.set(device, client);
+
+	let log = `setting ${device.name}`;
+	if (data.rate_egress)
+		log += ` e:${data.rate_egress}`;
+	if (data.rate_ingress)
+		log += ` i:${data.rate_ingress}`;
+	INFO(log);
+
+	return true;
+}
+
 // provide handler to reload all clients (e.g. after ifdown/up)
 function reload_tc() {
 	for (let name, device in devices) {
-		if (!ops.device.add(name))
+		if (!ops.device.add(device))
 			continue;
 		for (let address, client in device.clients)
 			ops.client.set(device, client);
@@ -350,6 +381,42 @@ function run_service() {
 				device:"",
 				address:"",
 				defaults:"",
+				rate:"",
+				rate_ingress:"",
+				rate_egress:"",
+			}
+		},
+		device_set: {
+			call: function(req) {
+				let r_i = req.args.rate_ingress ?? req.args.rate;
+				let r_e = req.args.rate_egress ?? req.args.rate;
+
+				if (!req.args.device || (!r_i && !r_e))
+					return ubus.STATUS_INVALID_ARGUMENT;
+
+				let device = get_device(devices, req.args.device);
+				if (!device)
+					return ubus.STATUS_INVALID_ARGUMENT;
+
+				let data = {
+					rate_ingress: r_i,
+					rate_egress: r_e
+				};
+
+				if (!set_device(device, data))
+					return ubus.STATUS_UNKNOWN_ERROR;
+
+				return 0;
+			},
+			/*
+			 Set or update device limits.
+			 @param device: REQUIRED: network device name
+			 @param rate: OPTIONAL: apply HTB-compatible value (numeric or suffixed) to both ingress and egress
+			 @param rate_ingress: OPTIONAL: apply HTB-compatible value (numeric or suffixed) to ingress
+			 @param rate_egress: OPTIONAL: apply HTB-compatible value (numeric or suffixed) to egress
+			 */
+			args: {
+				device:"",
 				rate:"",
 				rate_ingress:"",
 				rate_egress:"",
